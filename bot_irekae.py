@@ -4,6 +4,7 @@
 1. 体験中の子ごとに「🔄入会きりかえ」へカードを1枚出す
 2. スタッフがカードに ✅ を押すと、次の実行で ベーシック＋部屋を見る を付け、体験中を外す
 3. 毎週月曜9時に、体験スタートから28日以上たった体験中の子をまとめて知らせる
+4. 新しく「保護者」を選んだ人のカードを出し、スタッフが ✅ を押したら個人のお部屋を見えるようにする（自己申告だけでは見せない）
 手でロールを変えた場合も、ベーシックの子には「部屋を見る」を付ける。
 `python bot_irekae.py` は確認だけ。実際に動かすときは `--apply` を付ける。
 
@@ -28,6 +29,7 @@ KOBETSU = {"1353932777279721533", "1486918317716537344"}   # 個別遊びコー�
 STAFF, ASA_VC = "1173411726058852412", "1167330758927597608"   # スタッフ、🌅朝の会の部屋
 NOTIFY = "900958054500147280"   # 週1回のお知らせ先
 OPEN, DAYS = "🌱 体験中", 28
+PARENT, OPEN_P = "1242739058782900285", "👪 保護者の確認"
 WHY = "体験→ベーシック 切り替え"
 JST = datetime.timezone(datetime.timedelta(hours=9))
 SILENT = {"allowed_mentions": {"parse": []}, "flags": 4096}
@@ -58,13 +60,13 @@ def all_members():
         if len(page) < 1000: return {m["user"]["id"]: m for m in out if not m["user"].get("bot")}
         after = page[-1]["user"]["id"]
 
-def open_cards(me):
+def open_cards(me, head=OPEN):
     cards, before = {}, ""
     while True:
         page = api("GET", f"/channels/{CARD_CH}/messages?limit=100{before}")
         for m in page:
             hit = re.search(r"<@!?(\d+)>", m["content"])
-            if m["author"]["id"] == me and m["content"].startswith(OPEN) and hit: cards.setdefault(hit.group(1), m)
+            if m["author"]["id"] == me and m["content"].startswith(head) and hit: cards.setdefault(hit.group(1), m)
         if len(page) < 100: return cards
         before = f"&before={page[-1]['id']}"
 
@@ -86,16 +88,23 @@ def run(apply, now):
             do("PUT", f"/guilds/{GID}/members/{uid}/roles/{role}", None, WHY); members[uid]["roles"].append(role)
     def close(card, text): do("PATCH", f"/channels/{CARD_CH}/messages/{card['id']}", {"content": text, "allowed_mentions": {"parse": []}})
 
+    def checked(card):
+        """カードに ✅ を押した人（Bot以外）"""
+        if not any(r["emoji"]["name"] == "✅" and r["count"] > 1 for r in card.get("reactions", [])): return []
+        return [u for u in api("GET", f"/channels/{CARD_CH}/messages/{card['id']}/reactions/{urllib.parse.quote('✅')}?limit=100") if not u.get("bot")]
+    def post(text):
+        msg = do("POST", f"/channels/{CARD_CH}/messages", {"content": text, **SILENT})
+        do("PUT", f"/channels/{CARD_CH}/messages/{msg['id']}/reactions/{urllib.parse.quote('✅')}/@me")
+
     for uid, card in cards.items():
         m = members.get(uid)
         if not m: close(card, "👋 サーバーを退出しました（元のカード: 体験中）"); continue
         if TRIAL not in m["roles"]: close(card, f"☑️ {name(m)} さん：体験中ではなくなりました"); continue
-        if any(r["emoji"]["name"] == "✅" and r["count"] > 1 for r in card.get("reactions", [])):
-            who = [u for u in api("GET", f"/channels/{CARD_CH}/messages/{card['id']}/reactions/{urllib.parse.quote('✅')}?limit=100") if not u.get("bot")]
-            if who:
-                add(uid, BASIC); add(uid, room)      # 付けてから外す（途中で止まっても何も見えなくならない）
-                do("DELETE", f"/guilds/{GID}/members/{uid}/roles/{TRIAL}", None, WHY); m["roles"].remove(TRIAL)
-                close(card, f"🎉 {name(m)} さん：ベーシックに切り替えました（{now:%m/%d}・✅ {who[0].get('global_name') or who[0]['username']}）")
+        who = checked(card)
+        if who:
+            add(uid, BASIC); add(uid, room)      # 付けてから外す（途中で止まっても何も見えなくならない）
+            do("DELETE", f"/guilds/{GID}/members/{uid}/roles/{TRIAL}", None, WHY); m["roles"].remove(TRIAL)
+            close(card, f"🎉 {name(m)} さん：ベーシックに切り替えました（{now:%m/%d}・✅ {who[0].get('global_name') or who[0]['username']}）")
     started = set()
     for uid, m in members.items():
         if KOBETSU & set(m["roles"]) and not {TRIAL, BASIC, STAFF} & set(m["roles"]) and in_asanokai(uid):
@@ -111,8 +120,19 @@ def run(apply, now):
         if days >= DAYS: late.append((days, name(m)))
         note = "　※個別コースから" if uid in started else ""
         if uid not in cards:
-            msg = do("POST", f"/channels/{CARD_CH}/messages", {"content": f"{OPEN}：{name(m)} さん（<@{uid}>）{note}\n体験スタート {since:%Y/%m/%d}　入会が決まったら ✅ を押してください", **SILENT})
-            do("PUT", f"/channels/{CARD_CH}/messages/{msg['id']}/reactions/{urllib.parse.quote('✅')}/@me")
+            post(f"{OPEN}：{name(m)} さん（<@{uid}>）{note}\n体験スタート {since:%Y/%m/%d}　入会が決まったら ✅ を押してください")
+    cards_p = open_cards(me, OPEN_P)
+    for uid, card in cards_p.items():
+        m = members.get(uid)
+        if not m: close(card, "👋 サーバーを退出しました（元のカード: 保護者の確認）")
+        elif PARENT not in m["roles"] or room in m["roles"]: close(card, f"☑️ {name(m)} さん：保護者の確認は不要になりました")
+        else:
+            who = checked(card)
+            if who:
+                add(uid, room); close(card, f"👪 {name(m)} さん：保護者と確認しました（{now:%m/%d}・✅ {who[0].get('global_name') or who[0]['username']}）")
+    for uid, m in members.items():
+        if uid not in cards_p and PARENT in m["roles"] and not (KOBETSU | {room, BASIC, TRIAL, STAFF}) & set(m["roles"]):
+            post(f"{OPEN_P}：{name(m)} さん（<@{uid}>）\nフォレストの子のおうちの人だと確認できたら ✅ を押してください（個人のお部屋が見えるようになります）")
     if late and now.weekday() == 0 and now.hour == 9 and now.minute < 10:   # 10分ごとの実行で1回だけ
         text = f"<@{NOTIFY}> 体験スタートから{DAYS}日以上たった、体験中の方です。入会済みならカードに ✅ をお願いします。\n" + "\n".join(f"・{n} さん（{d}日）" for d, n in sorted(late, reverse=True))
         do("POST", f"/channels/{CARD_CH}/messages", {"content": text[:1900], "allowed_mentions": {"users": [NOTIFY]}})
