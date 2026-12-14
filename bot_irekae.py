@@ -3,6 +3,8 @@
 0. 個別コースの子が「朝の会の部屋」に入ったら、体験中を付ける（その日が体験スタート）
 1. 体験中の子ごとに「🔄入会きりかえ」へカードを1枚出す
 2. スタッフがカードに ✅ を押すと、次の実行で ベーシック＋部屋を見る を付け、体験中を外す
+   ❌（未入会）を押すと、体験中を外してカードを閉じる（月曜のお知らせからも消える。個別コースの子も、もう体験中を付け直さない）
+   ⏸️（まだ検討中）を押すと、その日から28日間は月曜のお知らせに出さない。28日たったらカードを出し直す
 3. 毎週月曜9時に、体験スタートから28日以上たった体験中の子をまとめて知らせる
 4. 新しく「保護者」を選んだ人のカードを出し、スタッフが ✅ を押したら個人のお部屋を見えるようにする（自己申告だけでは見せない）
 手でロールを変えた場合も、ベーシックの子には「部屋を見る」を付ける。
@@ -31,6 +33,11 @@ NOTIFY = "900958054500147280"   # 週1回のお知らせ先
 OPEN, DAYS = "🌱 体験中", 28
 PARENT, OPEN_P = "1242739058782900285", "👪 保護者の確認"
 WHY = "体験→ベーシック 切り替え"
+NO_HEAD = "🚪 未入会"   # ❌ で閉じたカードの書き出し（個別コースの子に体験中を付け直さないための目印）
+GUIDE = f"入会 ✅ ／ 未入会 ❌ ／ まだ検討中 ⏸️（{DAYS}日間お知らせに出しません）"
+OLD_GUIDE = "入会が決まったら ✅ を押してください"
+PAUSE = re.compile(r"\n?⏸️ 検討中：(\d{4}/\d\d/\d\d) までお知らせに出しません[^\n]*")
+def plain(e): return e.replace("\ufe0f", "")   # ⏸️ は異体字セレクタの有無がゆれるので外して比べる
 JST = datetime.timezone(datetime.timedelta(hours=9))
 SILENT = {"allowed_mentions": {"parse": []}, "flags": 4096}
 
@@ -88,13 +95,19 @@ def run(apply, now):
             do("PUT", f"/guilds/{GID}/members/{uid}/roles/{role}", None, WHY); members[uid]["roles"].append(role)
     def close(card, text): do("PATCH", f"/channels/{CARD_CH}/messages/{card['id']}", {"content": text, "allowed_mentions": {"parse": []}})
 
-    def checked(card):
-        """カードに ✅ を押した人（Bot以外）"""
-        if not any(r["emoji"]["name"] == "✅" and r["count"] > 1 for r in card.get("reactions", [])): return []
-        return [u for u in api("GET", f"/channels/{CARD_CH}/messages/{card['id']}/reactions/{urllib.parse.quote('✅')}?limit=100") if not u.get("bot")]
-    def post(text):
+    def checked(card, emoji="✅"):
+        """カードにその絵文字を押した人（Bot以外）"""
+        r = next((r for r in card.get("reactions", []) if plain(r["emoji"]["name"]) == plain(emoji)), None)
+        if not r or r["count"] - (1 if r.get("me", True) else 0) <= 0: return []
+        return [u for u in api("GET", f"/channels/{CARD_CH}/messages/{card['id']}/reactions/{urllib.parse.quote(r['emoji']['name'])}?limit=100") if not u.get("bot")]
+    def react(mid, emojis):
+        for e in emojis: do("PUT", f"/channels/{CARD_CH}/messages/{mid}/reactions/{urllib.parse.quote(e)}/@me")
+    def post(text, emojis=("✅",)):
         msg = do("POST", f"/channels/{CARD_CH}/messages", {"content": text, **SILENT})
-        do("PUT", f"/channels/{CARD_CH}/messages/{msg['id']}/reactions/{urllib.parse.quote('✅')}/@me")
+        react(msg["id"], emojis)
+        return msg
+    def who_name(u): return u.get("global_name") or u["username"]
+    declined = set(open_cards(me, NO_HEAD))   # ❌ で未入会にした子
 
     for uid, card in cards.items():
         m = members.get(uid)
@@ -104,10 +117,30 @@ def run(apply, now):
         if who:
             add(uid, BASIC); add(uid, room)      # 付けてから外す（途中で止まっても何も見えなくならない）
             do("DELETE", f"/guilds/{GID}/members/{uid}/roles/{TRIAL}", None, WHY); m["roles"].remove(TRIAL)
-            close(card, f"🎉 {name(m)} さん：ベーシックに切り替えました（{now:%m/%d}・✅ {who[0].get('global_name') or who[0]['username']}）")
+            close(card, f"🎉 {name(m)} さん：ベーシックに切り替えました（{now:%m/%d}・✅ {who_name(who[0])}）"); continue
+        no = checked(card, "❌")
+        if no:
+            do("DELETE", f"/guilds/{GID}/members/{uid}/roles/{TRIAL}", None, "未入会（体験終了）"); m["roles"].remove(TRIAL)
+            close(card, f"{NO_HEAD}：{name(m)} さん（<@{uid}>）体験中を外しました（{now:%m/%d}・❌ {who_name(no[0])}）")
+            declined.add(uid); continue
+        text = card["content"].replace(OLD_GUIDE, GUIDE)
+        pz = PAUSE.search(text)
+        if pz and datetime.datetime.strptime(pz.group(1), "%Y/%m/%d").date() < now.date():
+            # 検討中の期間が終わった → カードを出し直す（⏸️ をもう一度押せるように）
+            text = PAUSE.sub("", text).replace("\n（検討中の期間が終わりました）", "") + "\n（検討中の期間が終わりました）"
+            do("DELETE", f"/channels/{CARD_CH}/messages/{card['id']}")
+            cards[uid] = {**post(text, ("✅", "❌", "⏸️")), "content": text}; continue
+        if not pz:
+            wait = checked(card, "⏸️")
+            if wait:
+                text += f"\n⏸️ 検討中：{now.date() + datetime.timedelta(days=DAYS):%Y/%m/%d} までお知らせに出しません（{who_name(wait[0])}）"
+        if text != card["content"]:
+            do("PATCH", f"/channels/{CARD_CH}/messages/{card['id']}", {"content": text, "allowed_mentions": {"parse": []}}); card["content"] = text
+        mine = {plain(r["emoji"]["name"]) for r in card.get("reactions", []) if r.get("me", True)}
+        react(card["id"], [e for e in ("❌", "⏸️") if plain(e) not in mine])   # 前からあるカードにも ❌ ⏸️ を足す
     started = set()
     for uid, m in members.items():
-        if KOBETSU & set(m["roles"]) and not {TRIAL, BASIC, STAFF} & set(m["roles"]) and in_asanokai(uid):
+        if KOBETSU & set(m["roles"]) and not {TRIAL, BASIC, STAFF} & set(m["roles"]) and uid not in declined and in_asanokai(uid):
             add(uid, TRIAL); started.add(uid)
     late = []
     for uid, m in members.items():
@@ -117,10 +150,12 @@ def run(apply, now):
         since = (now.date() if uid in started else datetime.datetime.strptime(hit.group(1), "%Y/%m/%d").date() if hit
                  else datetime.datetime.fromisoformat(m["joined_at"]).astimezone(JST).date())
         days = (now.date() - since).days
-        if days >= DAYS: late.append((days, name(m)))
+        pz = PAUSE.search(cards[uid]["content"]) if uid in cards else None
+        paused = pz and datetime.datetime.strptime(pz.group(1), "%Y/%m/%d").date() >= now.date()
+        if days >= DAYS and not paused: late.append((days, name(m)))
         note = "　※個別コースから" if uid in started else ""
         if uid not in cards:
-            post(f"{OPEN}：{name(m)} さん（<@{uid}>）{note}\n体験スタート {since:%Y/%m/%d}　入会が決まったら ✅ を押してください")
+            post(f"{OPEN}：{name(m)} さん（<@{uid}>）{note}\n体験スタート {since:%Y/%m/%d}　{GUIDE}", ("✅", "❌", "⏸️"))
     cards_p = open_cards(me, OPEN_P)
     for uid, card in cards_p.items():
         m = members.get(uid)
@@ -134,7 +169,7 @@ def run(apply, now):
         if uid not in cards_p and PARENT in m["roles"] and not (KOBETSU | {room, BASIC, TRIAL, STAFF}) & set(m["roles"]):
             post(f"{OPEN_P}：{name(m)} さん（<@{uid}>）\nフォレストの子のおうちの人だと確認できたら ✅ を押してください（個人のお部屋が見えるようになります）")
     if late and now.weekday() == 0 and now.hour == 9 and now.minute < 10:   # 10分ごとの実行で1回だけ
-        text = f"<@{NOTIFY}> 体験スタートから{DAYS}日以上たった、体験中の方です。入会済みならカードに ✅ をお願いします。\n" + "\n".join(f"・{n} さん（{d}日）" for d, n in sorted(late, reverse=True))
+        text = f"<@{NOTIFY}> 体験スタートから{DAYS}日以上たった、体験中の方です。カードに 入会 ✅ ／ 未入会 ❌ ／ まだ検討中 ⏸️ をお願いします。\n" + "\n".join(f"・{n} さん（{d}日）" for d, n in sorted(late, reverse=True))
         do("POST", f"/channels/{CARD_CH}/messages", {"content": text[:1900], "allowed_mentions": {"users": [NOTIFY]}})
     print(f"体験中 {sum(TRIAL in m['roles'] for m in members.values())}人 / {DAYS}日以上 {len(late)}人")
 
